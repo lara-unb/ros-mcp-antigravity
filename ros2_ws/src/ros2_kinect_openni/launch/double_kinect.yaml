@@ -1,0 +1,18 @@
+launch:
+- node:
+    pkg: "ros2_kinect_openni"
+    exec: "nite2_tracker"
+    name: "nite2_tracker_k2"
+    param:
+    -
+      name: "camera_frame"
+      value: "k2"
+    -
+      name: "output_image"
+      value: "k2_image"
+    -
+      # Obrigatorio ao rodar mais de um Kinect: sem isso, ambos os nos
+      # abririam o mesmo dispositivo via ANY_DEVICE. Descubra a URI com
+      # "NiViewer" ou lsusb/udevadm e substitua o valor abaixo.
+      name: "device_uri"
+      value: "1d27/0601@2/2"

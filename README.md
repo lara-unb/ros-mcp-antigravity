@@ -1,6 +1,10 @@
 # DockerRosAntigravity
 
-Este projeto integra o **Antigravity CLI** (`agy`) com o **ROS MCP Server** para controlar e monitorar robôs ROS 2, incluindo o UR3 e o URSim. O projeto base está disponível no repositório [robotmcp/ros-mcp-server](https://github.com/robotmcp/ros-mcp-server); este repositório adapta essa integração para o UR3 e o CoppeliaSim.
+Este projeto integra o rastreamento de esqueleto do **Kinect v1** ao ecossistema
+**ROS 2, UR3 e ROS MCP Server**, permitindo monitoramento e planejamento com
+clientes MCP como o Antigravity CLI (`agy`) e o Copilot. Também há suporte a
+URSim e CoppeliaSim. O servidor MCP é baseado em
+[robotmcp/ros-mcp-server](https://github.com/robotmcp/ros-mcp-server).
 
 A infraestrutura ROS (`rosbridge` e `ros-mcp-server`) roda em containers Docker. O **Antigravity CLI (`agy`) roda diretamente no host**, fora do docker, ele se conecta ao `ros-mcp-server` por HTTP, como qualquer outro cliente de rede. Desta forma, também é possível utilizar outros agentes para comunicar com o ros-mcp-server.
 
@@ -10,8 +14,45 @@ A infraestrutura ROS (`rosbridge` e `ros-mcp-server`) roda em containers Docker.
 Host (Ubuntu 22.04)
 ├── agy (Antigravity CLI)            ──HTTP (MCP)──►  container ros-mcp-server:9000
 ├── driver ur_robot_driver / URSim   ──ROS2/DDS ──►  container rosbridge:9090
+├── Kinect / NiTE2 (container)        ──ROS2/DDS ──►  driver UR3 e rosbridge
 └── scripts/robots/... (ex: ur3_controller.py) ──WebSocket──►  container rosbridge:9090
 ```
+
+Os pacotes ROS estão em [`ros2_ws/src/`](ros2_ws/src/), os Dockerfiles em
+[`docker/`](docker/) e a documentação do rastreador em
+[`documentos/kinect/`](documentos/kinect/). Os pacotes externos foram
+incorporados com suas respectivas licenças:
+
+- [`aruco_ros`](https://github.com/pal-robotics/aruco_ros), revisão
+  `86a0bbb76c935095334ba31682f0246efb44e148`;
+- [`easy_handeye2`](https://github.com/marcoesposito1988/easy_handeye2), revisão
+  `29bd50a7939e853d768d203d2abc61eb6e50facc`.
+
+O [guia técnico do Kinect](documentos/kinect/README.md) complementa este
+README com frames, calibração, tópicos, limitações e histórico dos testes.
+O [guia de operação](guia-de-operacao.md) reúne procedimentos
+práticos, incluindo a calibração da câmera e o planejamento sem movimento.
+Os [comandos Docker e ROS 2](documentos/kinect/Comandos%20Docker.md) detalham
+o uso manual do rastreador; os comandos principais de instalação e inicialização
+ficam neste README.
+
+## Serviços Docker
+
+O arquivo [`docker-compose.yml`](docker-compose.yml) reúne os serviços, sem
+mesclar suas imagens ou dependências:
+
+| Serviço | Função | Inicialização |
+|---|---|---|
+| `ros-mcp-server` | Servidor MCP HTTP, porta 9000 | Padrão |
+| `rosbridge` | Acesso ROS por WebSocket, porta 9090 | Padrão |
+| `kinect-dev` | Kinect, TF manual e compilação do workspace montado | Perfil `kinect-dev` |
+| `kinect-prod` | Kinect e TF manual, workspace compilado na imagem | Perfil `kinect-prod` |
+
+Use apenas um perfil Kinect por vez: ambos acessam o mesmo sensor e publicam os
+mesmos frames. `docker compose up` sem perfil inicia apenas os serviços padrão.
+Os contêineres usam rede do host; os serviços Kinect também exigem acesso USB
+privilegiado. As imagens dos serviços MCP/rosbridge não são imagens ROS para
+o Kinect; cada Dockerfile mantém suas próprias dependências.
 
 ## Pré-requisitos
 
@@ -52,7 +93,11 @@ versionado como modelo.
 docker compose up --build -d
 ```
 
-Esse comando constrói as imagens `Dockerfile.ros-mcp-server` e `Dockerfile.rosbridge` e inicia os containers `ros-mcp-server` e `rosbridge`. O primeiro build pode demorar porque instala as dependências online. Os builds seguintes aproveitam o cache do Docker e do `uv`.
+Esse comando constrói as imagens a partir de `docker/Dockerfile.ros-mcp-server` e `docker/Dockerfile.rosbridge` e inicia os containers `ros-mcp-server` e `rosbridge`. O primeiro build pode demorar porque instala as dependências online. Os builds seguintes aproveitam o cache do Docker e do `uv`.
+
+O servidor MCP usa `fastmcp` 2.x e `mcp` 1.x; suas dependências estão
+declaradas em [`ros-mcp-server/pyproject.toml`](ros-mcp-server/pyproject.toml).
+Após modificá-las, reconstrua a imagem para aplicá-las.
 
 ### 3. Verificar o estado dos serviços
 
@@ -116,6 +161,80 @@ em `scripts/robots/ur3/real/` ou `scripts/robots/ur3/coppeliasim/`.
 
 Esse script abre o driver ROS 2 em uma nova janela, inicia o Compose (rosbridge + ros-mcp-server) e roda o `agy` diretamente no host, encerrando os serviços Docker ao sair.
 
+## Kinect e UR3 juntos
+
+O fluxo integrado usa o Kinect v1 por USB, Linux com X11 e ROS 2 Humble com
+`ur_robot_driver` no host. Ligue o robô, coloque-o em modo remoto e execute o
+programa External Control. O driver é iniciado para o UR3 real em
+`192.168.1.102`; o inicializador não envia trajetórias por si só.
+
+Na raiz deste repositório, construa as imagens antes da primeira execução:
+
+```bash
+docker compose build
+docker compose --profile kinect-dev build kinect-dev
+```
+
+Inicie todos os componentes em um terminal:
+
+```bash
+./shell/start_integrated.sh          # desenvolvimento; sem agy
+./shell/start_integrated.sh --agy    # também abre o agente Antigravity
+```
+
+O terminal permanece associado à sessão; Ctrl+C encerra o driver e os três
+contêineres iniciados por ela. O comando recusa iniciar se os contêineres
+necessários ou qualquer uma das variantes do Kinect já existirem, sem removê-los
+ou renomeá-los. Ao sair do `agy`, quando utilizado, a sessão também termina.
+Para clientes como o
+Copilot, conecte ao MCP em `http://127.0.0.1:9000/mcp`.
+
+Para produção, construa a imagem runtime e use `--prod` (com ou sem `--agy`):
+
+```bash
+docker compose --profile kinect-prod build kinect-prod
+./shell/start_integrated.sh --prod
+```
+
+Ambos os modos integrados iniciam o rastreador **e** a transformação estática
+manual `base_link → k1`; o modo dev recompila o workspace na inicialização.
+Após alterar a calibração em
+[`static_camera_to_robot_tf.launch.py`](ros2_ws/src/ros2_kinect_openni/launch/static_camera_to_robot_tf.launch.py),
+reinicie a sessão dev. Em produção, reconstrua antes a imagem com
+`docker compose --profile kinect-prod build kinect-prod` e reinicie a sessão:
+o código de calibração está incorporado à imagem. Não publique outra TF para o
+mesmo par de frames.
+O comando informa quando os contêineres foram iniciados, mas isso não garante
+que o build, o sensor, a descoberta DDS ou o driver estejam prontos. Acompanhe
+os logs exibidos no terminal e confira os tópicos e as transformações antes de
+qualquer movimento.
+
+Por padrão todos usam `ROS_DOMAIN_ID=0`. Para outro domínio, exporte-o no
+terminal **antes** de executar o inicializador, por exemplo
+`export ROS_DOMAIN_ID=5`; ele prevalece sobre o `.env` do Compose e também é
+passado ao driver. O Kinect usa Fast DDS com UDP, enquanto os serviços MCP e
+rosbridge usam Cyclone DDS, todos em rede host.
+
+Para abrir o visualizador após o rastreador estar pronto, em outro terminal X11:
+
+```bash
+xhost +local:root
+docker exec -it ros2-kinect bash -c 'source /opt/ros/humble/setup.bash && source /ros2_ws/install/setup.bash && ros2 run rqt_image_view rqt_image_view /k1_image'
+```
+
+No modo de produção, substitua `ros2-kinect` por `ros2-kinect-prod`. O comando
+`xhost` concede acesso local ao servidor gráfico; revise essa permissão de
+acordo com a política da máquina. A calibração é aproximada e a captura da mão
+não foi validada em movimento real: consulte os limites, a calibração e as
+precauções em [`documentos/kinect/README.md`](documentos/kinect/README.md) e
+[`scripts/robots/README.md`](scripts/robots/README.md) antes de operar o robô.
+Os scripts independentes anteriores continuam disponíveis.
+Para uso apenas do Kinect, consulte o
+[guia de execução independente](documentos/kinect/README.md#script-de-orquestração).
+Os scripts independentes removem um contêiner preexistente com o mesmo nome;
+confira-o antes de executá-los. A variante de produção independente não publica
+a TF manual, diferentemente do modo integrado.
+
 ## Diagnóstico rápido
 
 ```bash
@@ -125,7 +244,7 @@ docker compose logs rosbridge
 docker exec -it ros-mcp-server bash
 ```
 
-Se a porta `9090` ou `9000` já estiver ocupada, altere o mapeamento correspondente em `docker-compose.yml`/`Dockerfile.ros-mcp-server` e ajuste a URL usada pelo `agy` no host.
+Se a porta `9090` ou `9000` já estiver ocupada, consulte a configuração dos serviços em `docker-compose.yml` e `docker/Dockerfile.ros-mcp-server` e ajuste a URL usada pelo `agy` no host. Como a rede é do host, não há mapeamento de portas Compose.
 
 ## Configurar o GitHub Copilot Chat (VS Code) para usar o `ros-mcp-server`
 

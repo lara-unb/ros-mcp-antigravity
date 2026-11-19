@@ -1,0 +1,178 @@
+# syntax=docker/dockerfile:1
+
+# Imagem base fixada por digest para builds reprodutíveis
+ARG BASE_IMAGE=ros:humble-ros-base-jammy@sha256:1813d3c85d7f96ff7d3012d865204583255740182db5d0065f8f8cd029a83138
+
+# ==========================================
+# Estágio 1: Builder (Oficina de Compilação)
+# ==========================================
+FROM ${BASE_IMAGE} AS builder
+
+# Commits/checksum fixos (reprodutibilidade): mesmas versões usadas nos builds anteriores.
+ARG OPENNI2_REF=3b787cc8b06e4129d1c5d7daf99e04413ac42266
+ARG LIBFREENECT_REF=09a1f098040d00e6070c18174904547ec31d2774
+ARG NITE_URL=https://sourceforge.net/projects/roboticslab/files/External/nite/NiTE-Linux-x64-2.2.tar.bz2/download
+ARG NITE_SHA256=b07eeaf3ea14d952a88ae35dff174d8c4de01c1ff8b4c33b3d39c610ced9fe00
+
+ENV DEBIAN_FRONTEND=noninteractive
+WORKDIR /opt
+
+# [MODIFICADO] Adicionado python3-pip e dependências do OpenCV
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+    git wget ccache build-essential cmake libusb-1.0-0-dev libudev-dev \
+    openjdk-8-jdk freeglut3-dev libxmu-dev libxi-dev \
+    libopencv-dev libopencv-contrib-dev python3-opencv python3-pip \
+    python3-colcon-common-extensions ros-humble-cv-bridge
+
+# Usa os wrappers do ccache automaticamente para acelerar recompilações
+ENV PATH="/usr/lib/ccache:${PATH}" \
+    CCACHE_DIR=/root/.ccache
+
+# Build OpenNI2 (clone raso pelo commit fixo, sem baixar todo o histórico)
+RUN --mount=type=cache,target=/root/.ccache \
+    mkdir OpenNI2 && cd OpenNI2 \
+    && git init -q \
+    && git remote add origin https://github.com/occipital/OpenNI2.git \
+    && git fetch -q --depth 1 origin "${OPENNI2_REF}" \
+    && git checkout -q FETCH_HEAD \
+    && make -j$(nproc)
+
+# Build Kinect v1 OpenNI2 driver (clone raso pelo commit fixo)
+RUN --mount=type=cache,target=/root/.ccache \
+    mkdir libfreenect && cd libfreenect \
+    && git init -q \
+    && git remote add origin https://github.com/OpenKinect/libfreenect.git \
+    && git fetch -q --depth 1 origin "${LIBFREENECT_REF}" \
+    && git checkout -q FETCH_HEAD \
+    && mkdir -p build && cd build \
+    && cmake .. -DBUILD_OPENNI2_DRIVER=ON \
+    && make -j$(nproc) \
+    && make install
+
+# Download do NiTE2 com verificação de integridade
+RUN wget -q -O /tmp/NiTE.tar.bz2 "${NITE_URL}" \
+    && echo "${NITE_SHA256}  /tmp/NiTE.tar.bz2" | sha256sum -c - \
+    && tar xjf /tmp/NiTE.tar.bz2 -C /opt \
+    && rm /tmp/NiTE.tar.bz2
+
+# Links simbólicos necessários para o compilador encontrar headers/libs
+RUN ln -sf /opt/OpenNI2/Bin/x64-Release/libOpenNI2.so /usr/local/lib/libOpenNI2.so \
+    && ln -sf /opt/OpenNI2/Bin/x64-Release/OpenNI2 /usr/local/lib/OpenNI2 \
+    && ln -sf /opt/OpenNI2/Include /usr/local/include/OpenNI2 \
+    && ln -sf /opt/NiTE-Linux-x64-2.2/Redist/libNiTE2.so /usr/local/lib/libNiTE2.so \
+    && ln -sf /opt/NiTE-Linux-x64-2.2/Include /usr/local/include/NiTE-Linux-x64-2.2 \
+    && ldconfig
+
+WORKDIR /ros2_ws
+COPY ros2_ws/src /ros2_ws/src
+
+# [ADICIONADO] Atualiza e instala todas as dependências de compilação dos pacotes do workspace
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
+    && (test -f /etc/ros/rosdep/sources.list.d/20-default.list || rosdep init) \
+    && rosdep update \
+    && rosdep install --from-paths src --ignore-src --dependency-types=build -r -y --skip-keys="OpenCv"
+
+# [MODIFICADO] Removido o --packages-select para que colcon compile toda a pasta src (incluindo easy_handeye2 e aruco_ros)
+RUN --mount=type=cache,target=/root/.ccache \
+    . /opt/ros/humble/setup.sh \
+    && colcon build
+
+# ==========================================
+# Estágio 2: Runtime (imagem de produção)
+# ==========================================
+FROM ${BASE_IMAGE} AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROS_DISTRO=humble \
+    ROS_DOMAIN_ID=0 \
+    LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib/x86_64-linux-gnu
+
+# [MODIFICADO] Adicionado python3-pip, ros-humble-rmw-cyclonedds-cpp (para
+# alinhar o RMW com o ros-mcp-UR3-antigravity, que fixa RMW_IMPLEMENTATION=rmw_cyclonedds_cpp)
+# e ros-humble-rqt-py-common (import direto de easy_handeye2/handeye_rqt_calibrator.py,
+# mas ausente do exec_depend do package.xml upstream — rosdep não instala sozinho)
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+    libusb-1.0-0 libudev1 freeglut3 libxmu6 libxi6 python3-pip \
+    ros-humble-cv-bridge ros-humble-rqt-image-view ros-humble-rmw-cyclonedds-cpp \
+    ros-humble-rqt-py-common usbutils
+
+# [ADICIONADO] Copia temporariamente o src e resolve apenas as dependências de execução (exec) 
+# Isso garante que pacotes como o ros-humble-rqt-gui-py sejam instalados sem sobrecarregar a imagem
+COPY ros2_ws/src /tmp/src
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
+    && (test -f /etc/ros/rosdep/sources.list.d/20-default.list || rosdep init) \
+    && rosdep update \
+    && rosdep install --from-paths /tmp/src --ignore-src --dependency-types=exec -r -y --skip-keys="OpenCv" \
+    && rm -rf /tmp/src /var/lib/apt/lists/*
+
+# 1. Apenas os binários/dados de runtime do OpenNI2 e NiTE2
+COPY --from=builder /opt/OpenNI2/Bin/x64-Release /opt/OpenNI2/Bin/x64-Release
+COPY --from=builder /opt/NiTE-Linux-x64-2.2/Redist /opt/NiTE-Linux-x64-2.2/Redist
+# 2. Drivers compilados do libfreenect
+COPY --from=builder /usr/local/lib/libfreenect* /usr/local/lib/
+COPY --from=builder /usr/local/lib/OpenNI2-FreenectDriver /usr/local/lib/OpenNI2-FreenectDriver
+# 3. Workspace do ROS compilado
+COPY --from=builder /ros2_ws/install /ros2_ws/install
+
+# Refaz os links simbólicos necessários em runtime
+RUN ln -sf /opt/OpenNI2/Bin/x64-Release/libOpenNI2.so /usr/local/lib/libOpenNI2.so \
+    && ln -sf /opt/OpenNI2/Bin/x64-Release/OpenNI2 /usr/local/lib/OpenNI2 \
+    && ln -sf /opt/NiTE-Linux-x64-2.2/Redist/libNiTE2.so /usr/local/lib/libNiTE2.so \
+    && mkdir -p /usr/local/lib/OpenNI2/Drivers \
+    && ln -sf /usr/local/lib/OpenNI2-FreenectDriver/libFreenectDriver.so \
+        /usr/local/lib/OpenNI2/Drivers/libFreenectDriver.so \
+    && mkdir -p /opt/OpenNI2/Bin/x64-Release/OpenNI2/Drivers \
+    && ln -sf /usr/local/lib/OpenNI2-FreenectDriver/libFreenectDriver.so \
+        /opt/OpenNI2/Bin/x64-Release/OpenNI2/Drivers/libFreenectDriver.so \
+    && ldconfig
+
+# Link simbólico esperado pelos executáveis
+RUN mkdir -p /ros2_ws \
+    && ln -sf /opt/NiTE-Linux-x64-2.2/Redist/NiTE2 /ros2_ws/NiTE2
+
+RUN echo "source /opt/ros/humble/setup.bash" >> /root/.bashrc \
+    && echo "source /ros2_ws/install/setup.bash" >> /root/.bashrc
+
+COPY --chmod=755 docker/kinect-entrypoint.sh /ros2_ws/entrypoint.sh
+
+WORKDIR /ros2_ws
+ENTRYPOINT ["/ros2_ws/entrypoint.sh"]
+CMD ["ros2", "run", "ros2_kinect_openni", "nite2_tracker"]
+
+# ==========================================
+# Estágio 3: Dev (alvo padrão de "docker build")
+# ==========================================
+FROM runtime AS dev
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake libusb-1.0-0-dev libudev-dev python3-colcon-common-extensions \
+    freeglut3-dev libxmu-dev libxi-dev \
+    ros-humble-rviz2
+
+# [ADICIONADO] Garante que as ferramentas de build dos pacotes clonados também estejam no estágio Dev
+# para que você possa digitar "colcon build" interativamente sem erros
+COPY ros2_ws/src /tmp/src
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
+    && (test -f /etc/ros/rosdep/sources.list.d/20-default.list || rosdep init) \
+    && rosdep update \
+    && rosdep install --from-paths /tmp/src --ignore-src -r -y --skip-keys="OpenCv" \
+    && rm -rf /tmp/src /var/lib/apt/lists/*
+
+COPY --from=builder /opt/OpenNI2/Include /opt/OpenNI2/Include
+COPY --from=builder /opt/NiTE-Linux-x64-2.2/Include /opt/NiTE-Linux-x64-2.2/Include
+RUN ln -sf /opt/OpenNI2/Include /usr/local/include/OpenNI2 \
+    && ln -sf /opt/NiTE-Linux-x64-2.2/Include /usr/local/include/NiTE-Linux-x64-2.2
+
+CMD ["bash"]

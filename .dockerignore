@@ -1,5 +1,8 @@
 .git
 gemini-cli/node_modules
 ros-mcp-server/.venv
+ros2_ws
+documentos/kinect
+kinect
 # stale artifact, never a live log — must not be baked into the image
 ur3_driver.log

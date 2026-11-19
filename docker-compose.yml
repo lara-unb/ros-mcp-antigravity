@@ -2,7 +2,7 @@ services:
   ros-mcp-server:
     build:
       context: .
-      dockerfile: Dockerfile.ros-mcp-server
+      dockerfile: docker/Dockerfile.ros-mcp-server
     container_name: ros-mcp-server
     network_mode: "host"
     environment:
@@ -16,10 +16,61 @@ services:
   rosbridge:
     build:
       context: .
-      dockerfile: Dockerfile.rosbridge
+      dockerfile: docker/Dockerfile.rosbridge
     container_name: rosbridge
     network_mode: "host"
     environment:
       - RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
       - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
     restart: unless-stopped
+
+  kinect-dev:
+    profiles: [kinect-dev]
+    image: ros2-kinect-humble:latest
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.kinect
+      target: dev
+    container_name: ros2-kinect
+    privileged: true
+    network_mode: host
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      FASTRTPS_DEFAULT_PROFILES_FILE: /etc/fastdds_udp.xml
+      DISPLAY: ${DISPLAY:-}
+    volumes:
+      - ./ros2_ws/src:/ros2_ws/src
+      - ./docker/fastdds_udp.xml:/etc/fastdds_udp.xml:ro
+      - /dev/bus/usb:/dev/bus/usb
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    command:
+      - bash
+      - -c
+      - >-
+        source /opt/ros/humble/setup.bash &&
+        cd /ros2_ws &&
+        colcon build --symlink-install &&
+        source /ros2_ws/install/setup.bash &&
+        exec ros2 launch ros2_kinect_openni tracker_with_manual_tf.launch.py
+
+  kinect-prod:
+    profiles: [kinect-prod]
+    image: ros2-kinect-humble:prod
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.kinect
+      target: runtime
+    container_name: ros2-kinect-prod
+    privileged: true
+    network_mode: host
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      FASTRTPS_DEFAULT_PROFILES_FILE: /etc/fastdds_udp.xml
+      DISPLAY: ${DISPLAY:-}
+    volumes:
+      - ./docker/fastdds_udp.xml:/etc/fastdds_udp.xml:ro
+      - /dev/bus/usb:/dev/bus/usb
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    command: [ros2, launch, ros2_kinect_openni, tracker_with_manual_tf.launch.py]

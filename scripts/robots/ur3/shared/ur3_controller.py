@@ -583,7 +583,19 @@ class UR3AutonomousController:
         await self.ws.send(json.dumps(traj_msg))
         print(f"[INFO] Trajetória publicada com {len(trajectory_points)} pontos.")
 
-    async def send_trajectory_action(self, trajectory_points, timeout=None):
+    async def cancel_trajectory_action(self, goal_id):
+        """Pede ao rosbridge o cancelamento de um goal enviado por send_trajectory_action."""
+        if self.ws is None:
+            return False
+        await self.ws.send(json.dumps({
+            "op": "cancel_action_goal",
+            "id": goal_id,
+            "action": "/scaled_joint_trajectory_controller/follow_joint_trajectory",
+            "feedback": True,
+        }))
+        return True
+
+    async def send_trajectory_action(self, trajectory_points, timeout=None, goal_id=None):
         """Alternativa a publish_trajectory: envia a trajetória via action
         FollowJointTrajectory (confirmado disponível em
         /scaled_joint_trajectory_controller/follow_joint_trajectory), recebendo
@@ -597,7 +609,8 @@ class UR3AutonomousController:
             max_t = trajectory_points[-1]["time_from_start"]
             timeout = max_t["sec"] + max_t["nanosec"] * 1e-9 + 10.0
 
-        goal_id = f"ur3_goal_{int(time.time() * 1000)}"
+        if goal_id is None:
+            goal_id = f"ur3_goal_{int(time.time() * 1000)}"
         goal = {
             "trajectory": {
                 "header": {"stamp": {"sec": 0, "nanosec": 0}},

@@ -1,0 +1,3 @@
+# Compatibilidade: os serviços agora estão em ../docker-compose.yml.
+# Use com: docker compose -f docker-compose.yml -f kinect/docker-compose.yml ...
+services: {}

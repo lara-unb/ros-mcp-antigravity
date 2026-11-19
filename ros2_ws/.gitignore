@@ -1,0 +1,17 @@
+# Build artifacts do ROS 2 / colcon
+build/
+install/
+log/
+
+# Compilados
+*.o
+*.so
+*.a
+
+# Sistema operacional
+.DS_Store
+Thumbs.db
+
+# Editores
+*~
+*.swp
